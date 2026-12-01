@@ -1,10 +1,13 @@
 import { CrRepo } from './cr-repo';
 import { ChangeRequest, Budget, PurchaseAgreement, COMMITTEE_DELTA_THRESHOLD } from './cr.types';
-import { CrStatus, CrAction } from './cr.enums';
+import { CrStatus, CrAction, isTerminal } from './cr.enums';
 import { assertTransition } from './cr-state-machine';
 import { computeTotals } from './cr-totals';
 import { Errors } from '../common/errors';
 import { ReqUser, hasPolicy } from '../common/policy';
+import { round2 } from '../common/money.util';
+
+type PolicyAction = 'u' | 'a' | 'x';
 
 /**
  * Orchestrates CR actions. The transition + audit helper is provided; the action methods are
@@ -23,8 +26,39 @@ export class CrService {
 	/** Load a CR for this user or throw NOT_FOUND. */
 	private getOrThrow(user: ReqUser, id: string): ChangeRequest {
 		const cr = this.repo.findOne(user, id);
-		if (!cr) throw Errors.notFound(`CR ${id} not found`);
+		if (!cr || cr.orgCode !== user.orgCode) throw Errors.notFound(`CR ${id} not found`);
 		return cr;
+	}
+
+	/** Throw FORBIDDEN unless the user holds a `cr_{action}_{scope}` policy matching this CR. */
+	private assertPolicy(user: ReqUser, action: PolicyAction, cr: ChangeRequest): void {
+		if (hasPolicy(user, `cr_${action}_o`)) return;
+		if (hasPolicy(user, `cr_${action}_w`) && user.workspaceIds.includes(cr.workspaceId)) return;
+		if (hasPolicy(user, `cr_${action}_u`) && cr.createdBy === user.id) return;
+		throw Errors.forbidden(`Missing cr_${action}_* permission for this change request`);
+	}
+
+	/** Throw unless the CR is in the expected (non-terminal) status for an action. */
+	private requireStatus(cr: ChangeRequest, expected: CrStatus, action: string): void {
+		if (isTerminal(cr.status)) throw Errors.terminal(`Cannot ${action} a ${cr.status} change request`);
+		if (cr.status !== expected) throw Errors.illegalTransition(`Cannot ${action} a ${cr.status} change request`);
+	}
+
+	private getAgreement(cr: ChangeRequest): PurchaseAgreement {
+		const agreement = this.agreements.get(cr.agreementId);
+		if (!agreement) throw Errors.notFound(`Agreement ${cr.agreementId} not found`);
+		if (agreement.orgCode !== cr.orgCode) throw Errors.forbidden('Agreement does not belong to this organization');
+		return agreement;
+	}
+
+	private getCommitteeConfig(): { members: string[]; head: string } {
+		if (!this.committeeConfig) throw Errors.validation('Committee is not configured');
+		return this.committeeConfig;
+	}
+
+	private initCommittee(cr: ChangeRequest): void {
+		const config = this.getCommitteeConfig();
+		cr.committee = { members: [...config.members], head: config.head, votes: [] };
 	}
 
 	/** Apply a legal transition and append an immutable audit entry. Provided helper. */
@@ -38,21 +72,53 @@ export class CrService {
 
 	submit(user: ReqUser, id: string, at: string): ChangeRequest {
 		const cr = this.getOrThrow(user, id);
-		if (!hasPolicy(user, 'cr_u_u') && !hasPolicy(user, 'cr_u_o')) throw Errors.forbidden('Cannot submit');
+		this.assertPolicy(user, 'u', cr);
 		this.transition(cr, CrStatus.SUBMITTED, CrAction.SUBMIT, user.id, at);
 		return this.repo.save(cr);
 	}
 
 	sendForApproval(user: ReqUser, id: string, at: string): ChangeRequest {
-		// TODO: move SUBMITTED -> PENDING_APPROVAL, and decide single-approver vs committee
-		//       routing based on |delta| and COMMITTEE_DELTA_THRESHOLD.
-		throw Errors.validation('sendForApproval not implemented');
+		const cr = this.getOrThrow(user, id);
+		this.assertPolicy(user, 'u', cr);
+		this.requireStatus(cr, CrStatus.SUBMITTED, 'send for approval');
+
+		const agreement = this.getAgreement(cr);
+		const totals = computeTotals(agreement, cr);
+		const isLarge = Math.abs(totals.delta) > COMMITTEE_DELTA_THRESHOLD;
+
+		// Validate everything (including committee availability) before mutating.
+		if (isLarge) this.getCommitteeConfig();
+
+		cr.totals = totals;
+		this.transition(cr, CrStatus.PENDING_APPROVAL, CrAction.SEND_FOR_APPROVAL, user.id, at);
+		if (isLarge) {
+			this.initCommittee(cr);
+			this.transition(
+				cr,
+				CrStatus.COMMITTEE_VOTING,
+				CrAction.SEND_FOR_APPROVAL,
+				user.id,
+				at,
+				'|delta| exceeds threshold; routed to committee',
+			);
+		}
+		return this.repo.save(cr);
 	}
 
 	approve(user: ReqUser, id: string, at: string): ChangeRequest {
-		// TODO: permission check (cr_a_*); legal transition; record approval + audit.
-		//       Committee CRs approve only via committee resolution.
-		throw Errors.validation('approve not implemented');
+		const cr = this.getOrThrow(user, id);
+		this.assertPolicy(user, 'a', cr);
+		this.requireStatus(cr, CrStatus.PENDING_APPROVAL, 'approve');
+		if (Math.abs(cr.totals.delta) > COMMITTEE_DELTA_THRESHOLD) {
+			throw Errors.validation('Large change requests must be resolved by committee vote');
+		}
+		if (cr.approvals.some((a) => a.userId === user.id && a.action === CrAction.APPROVE)) {
+			throw Errors.conflict('User has already approved this change request');
+		}
+
+		cr.approvals = [...cr.approvals, { userId: user.id, action: CrAction.APPROVE, at }];
+		this.transition(cr, CrStatus.APPROVED, CrAction.APPROVE, user.id, at);
+		return this.repo.save(cr);
 	}
 
 	castVote(user: ReqUser, id: string, decision: 'APPROVE' | 'REJECT', at: string): ChangeRequest {
@@ -61,20 +127,52 @@ export class CrService {
 	}
 
 	returnToDraft(user: ReqUser, id: string, at: string): ChangeRequest {
-		// TODO: PENDING_APPROVAL -> RETURNED -> editable as DRAFT; reset approval progress.
-		throw Errors.validation('return not implemented');
+		const cr = this.getOrThrow(user, id);
+		this.assertPolicy(user, 'a', cr);
+		this.requireStatus(cr, CrStatus.PENDING_APPROVAL, 'return');
+
+		this.transition(cr, CrStatus.RETURNED, CrAction.RETURN, user.id, at, 'Returned for rework');
+		this.transition(cr, CrStatus.DRAFT, CrAction.RETURN, user.id, at, 'Reopened for editing');
+		cr.approvals = [];
+		cr.committee = undefined;
+		return this.repo.save(cr);
 	}
 
 	reject(user: ReqUser, id: string, at: string): ChangeRequest {
-		// TODO: legal transition to REJECTED (terminal); budget untouched; audit.
-		throw Errors.validation('reject not implemented');
+		const cr = this.getOrThrow(user, id);
+		this.assertPolicy(user, 'a', cr);
+		this.transition(cr, CrStatus.REJECTED, CrAction.REJECT, user.id, at);
+		return this.repo.save(cr);
 	}
 
 	apply(user: ReqUser, id: string, at: string): ChangeRequest {
-		// TODO: require APPROVED + cr_x_* policy; check budget.balance covers a positive delta else
-		//       INSUFFICIENT_BUDGET; update budget, set APPLIED, audit. Recompute totals from the
-		//       agreement.
-		throw Errors.validation('apply not implemented');
+		const cr = this.getOrThrow(user, id);
+		this.assertPolicy(user, 'x', cr);
+		this.requireStatus(cr, CrStatus.APPROVED, 'apply');
+
+		const agreement = this.getAgreement(cr);
+		const budget = this.budgets.get(agreement.budgetId);
+		if (!budget) throw Errors.notFound(`Budget ${agreement.budgetId} not found`);
+		if (budget.orgCode !== cr.orgCode) throw Errors.forbidden('Budget does not belong to this organization');
+		if (budget.currency !== agreement.currency) throw Errors.validation('Budget currency does not match agreement currency');
+
+		const totals = computeTotals(agreement, cr);
+		if (totals.delta > 0 && budget.balance < totals.delta) {
+			throw Errors.insufficientBudget(`Budget balance ${budget.balance} cannot cover delta ${totals.delta}`);
+		}
+
+		// All validations passed; mutate.
+		cr.totals = totals;
+		if (totals.delta > 0) budget.balance = round2(budget.balance - totals.delta);
+		if (cr.draftChanges.lineItems?.length) {
+			agreement.lineItems = cr.draftChanges.lineItems.map((li) => ({ ...li }));
+			agreement.total = totals.newTotal;
+		}
+		if (cr.draftChanges.newEndDate) agreement.endDate = cr.draftChanges.newEndDate;
+
+		this.transition(cr, CrStatus.APPLIED, CrAction.APPLY, user.id, at);
+		cr.version += 1;
+		return this.repo.save(cr);
 	}
 
 	/** Read a single CR. */
@@ -91,8 +189,7 @@ export class CrService {
 	/** Recompute and persist totals for a CR (used by tests and before routing). Provided. */
 	recomputeTotals(user: ReqUser, id: string): ChangeRequest {
 		const cr = this.getOrThrow(user, id);
-		const agreement = this.agreements.get(cr.agreementId);
-		if (!agreement) throw Errors.notFound('Agreement not found');
+		const agreement = this.getAgreement(cr);
 		cr.totals = computeTotals(agreement, cr);
 		return this.repo.save(cr);
 	}

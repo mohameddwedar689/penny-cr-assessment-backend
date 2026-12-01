@@ -10,6 +10,7 @@ implement, and why? -->
 
 - **Task 0 (orient):** Read the brief, README, models/enums, repo, service, state machine, totals, and seed; wrote the domain-model summary below. No code changes.
 - **Task 1 (visible failures):** Fixed `round2` to round to the nearest cent instead of truncating (`Math.trunc` → `Math.round`), so fractional line totals like `3 × 6.669 = 20.007` become `20.01`. Completed `LEGAL_TRANSITIONS` for the full flow and tightened `assertTransition` to reject any edge not declared in the table (after the terminal-source check), closing the `DRAFT → APPROVED` hole.
+- **Task 2 (approval flow):** Implemented `sendForApproval`, `approve`, `returnToDraft`, `reject`, and `apply` behind a shared policy/status/agreement helper layer. `sendForApproval` recomputes totals before routing; `|delta| <= 1000` goes to `PENDING_APPROVAL`, larger deltas continue to `COMMITTEE_VOTING` with committee state initialised. `apply` revalidates the recomputed delta against the linked budget and throws `INSUFFICIENT_BUDGET` before mutating anything, then debits positive deltas, updates the agreement, marks `APPLIED`, and bumps the version. Returns reset approvals/committee; reject touches no budget.
 
 ## 2. Domain model
 <!-- Describe the domain in your own words: the entities, the state machine, and how transitions are
@@ -24,6 +25,10 @@ A buyer **Organization** owns **Users** (with `cr_{action}_{scope}` policies) an
 |---|---|---|
 | Money rounds to the nearest cent | `round2` uses `Math.round`; `lineTotal` and `sumMoney` both compose it | `src/common/money.util.ts` (`round2`, `lineTotal`, `sumMoney`) |
 | Only declared transitions are allowed | `assertTransition` rejects terminal sources, then throws `ILLEGAL_TRANSITION` unless `canTransition(from, to)` | `src/change-requests/cr-state-machine.ts` (`LEGAL_TRANSITIONS`, `assertTransition`) |
+| Terminal states are immutable | `requireStatus` and the single `transition` helper both reject terminal sources | `src/change-requests/cr-service.ts` (`requireStatus`, `transition`) |
+| Every state change is audited | All mutations route through `transition`, which appends `{action, byUserId, at, note}` | `src/change-requests/cr-service.ts` (`transition`) |
+| Budget is never overspent | `apply` recomputes totals and checks `delta > 0 && balance < delta` before any mutation | `src/change-requests/cr-service.ts` (`apply`) |
+| CRs stay inside their org | `getOrThrow` rejects a CR whose `orgCode` differs from the caller's | `src/change-requests/cr-service.ts` (`getOrThrow`) |
 
 ## 4. Testing strategy
 <!-- What did you test and why? What did you deliberately NOT test, and why was that a reasonable cut
@@ -35,7 +40,13 @@ given the time budget? -->
 <!-- The rules leave some things open to interpretation. Where you had to make a judgment call, state the
 decision you made and the reasoning behind it. -->
 
--
+- **Threshold boundary:** `|delta| === COMMITTEE_DELTA_THRESHOLD` stays with a single approver (`<=`), matching the brief and README; only strictly greater deltas route to committee. Tested at exactly 1000.
+- **Negative deltas:** applying a CR only consumes budget when `delta > 0`; a negative delta does not credit the budget. The brief only defines consumption for positive deltas, and silent refunds would be a separate business decision.
+- **Apply updates the agreement:** on apply I write `draftChanges.lineItems`/`newEndDate` onto the agreement and set `agreement.total = newTotal`, because applying an amendment should leave the agreement reflecting it. The CR version increments on apply.
+- **Routing vs single approval:** large CRs are routed during `sendForApproval`. If a large-delta CR somehow sits in `PENDING_APPROVAL`, `approve` refuses with `VALIDATION` rather than silently single-approving it.
+- **Return/reject permissions:** `returnToDraft`, `reject`, `approve`, and `castVote` use `cr_a_*`; `submit`/`sendForApproval` use `cr_u_*`; `apply` uses `cr_x_*`. Return resets `approvals` and `committee`.
+- **Reject reachability:** `REJECTED`/`CANCELLED` are only reachable from pre-approval live states (not from `APPROVED`), tightening the brief's "any non-terminal" shorthand so an approved CR cannot be rejected instead of applied.
+- **Committee config required:** routing a large delta without committee configuration throws `VALIDATION` before any state mutation.
 
 ## 6. Where I used AI
 <!-- Allowed and expected. Briefly: what you used it for, and how you verified the output. No transcripts
@@ -43,6 +54,7 @@ needed. -->
 
 - **Task 0:** AI assistant read the brief/scaffold and drafted the domain summary and an initial task plan. I verified the summary against the enums, types, state-machine table, service stubs, repo choke point, and seed fixtures, and confirmed the baseline test run (2 intentional failures, 3 passing).
 - **Task 1:** AI assistant proposed the `round2` fix and the completed transition table. I reviewed the edge set against the brief diagram, confirmed terminal states stay unreachable as sources, and verified the visible suite now passes 5/5.
+- **Task 2:** AI assistant drafted the action implementations and helper layer. I reviewed the order of validation vs. mutation (especially budget check before debit), checked that every status change goes through `transition`, and confirmed the existing suite still passes. Judgment calls (negative-delta handling, agreement update, return policy) are listed in §5 and will each have tests in Task 5.
 
 ## 7. What I'd improve with more time
 <!-- The riskiest part of your solution, known limitations, and what you'd do next. -->
