@@ -9,6 +9,7 @@
 implement, and why? -->
 
 - **Task 0 (orient):** Read the brief, README, models/enums, repo, service, state machine, totals, and seed; wrote the domain-model summary below. No code changes.
+- **Task 1 (visible failures):** Fixed `round2` to round to the nearest cent instead of truncating (`Math.trunc` → `Math.round`), so fractional line totals like `3 × 6.669 = 20.007` become `20.01`. Completed `LEGAL_TRANSITIONS` for the full flow and tightened `assertTransition` to reject any edge not declared in the table (after the terminal-source check), closing the `DRAFT → APPROVED` hole.
 
 ## 2. Domain model
 <!-- Describe the domain in your own words: the entities, the state machine, and how transitions are
@@ -21,7 +22,8 @@ A buyer **Organization** owns **Users** (with `cr_{action}_{scope}` policies) an
 
 | Invariant | How it's enforced | Where (file / function) |
 |---|---|---|
-|  |  |  |
+| Money rounds to the nearest cent | `round2` uses `Math.round`; `lineTotal` and `sumMoney` both compose it | `src/common/money.util.ts` (`round2`, `lineTotal`, `sumMoney`) |
+| Only declared transitions are allowed | `assertTransition` rejects terminal sources, then throws `ILLEGAL_TRANSITION` unless `canTransition(from, to)` | `src/change-requests/cr-state-machine.ts` (`LEGAL_TRANSITIONS`, `assertTransition`) |
 
 ## 4. Testing strategy
 <!-- What did you test and why? What did you deliberately NOT test, and why was that a reasonable cut
@@ -40,6 +42,7 @@ decision you made and the reasoning behind it. -->
 needed. -->
 
 - **Task 0:** AI assistant read the brief/scaffold and drafted the domain summary and an initial task plan. I verified the summary against the enums, types, state-machine table, service stubs, repo choke point, and seed fixtures, and confirmed the baseline test run (2 intentional failures, 3 passing).
+- **Task 1:** AI assistant proposed the `round2` fix and the completed transition table. I reviewed the edge set against the brief diagram, confirmed terminal states stay unreachable as sources, and verified the visible suite now passes 5/5.
 
 ## 7. What I'd improve with more time
 <!-- The riskiest part of your solution, known limitations, and what you'd do next. -->

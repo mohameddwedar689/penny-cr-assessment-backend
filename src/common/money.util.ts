@@ -5,9 +5,9 @@
  * Heads-up: one of the helpers here has a defect that surfaces in `test/cr-totals.spec.ts`.
  */
 
-/** Round a value to 2 decimal places. */
+/** Round a value to 2 decimal places (nearest cent). */
 export function round2(value: number): number {
-	return Math.trunc(value * 100) / 100;
+	return Math.round((value + Number.EPSILON) * 100) / 100;
 }
 
 /** Sum a list of monetary amounts. */
