@@ -4,7 +4,7 @@ import { CrStatus, CrAction, isTerminal } from './cr.enums';
 import { assertTransition } from './cr-state-machine';
 import { computeTotals } from './cr-totals';
 import { Errors } from '../common/errors';
-import { ReqUser, hasPolicy } from '../common/policy';
+import { ReqUser, hasPolicy, crReadScope } from '../common/policy';
 import { round2 } from '../common/money.util';
 
 type PolicyAction = 'u' | 'a' | 'x';
@@ -36,6 +36,15 @@ export class CrService {
 		if (hasPolicy(user, `cr_${action}_w`) && user.workspaceIds.includes(cr.workspaceId)) return;
 		if (hasPolicy(user, `cr_${action}_u`) && cr.createdBy === user.id) return;
 		throw Errors.forbidden(`Missing cr_${action}_* permission for this change request`);
+	}
+
+	/** True if the user's highest read scope covers this CR (org is checked by the repo). */
+	private canRead(user: ReqUser, cr: ChangeRequest): boolean {
+		const scope = crReadScope(user);
+		if (!scope || cr.orgCode !== user.orgCode) return false;
+		if (scope === 'o') return true;
+		if (scope === 'w') return user.workspaceIds.includes(cr.workspaceId);
+		return cr.createdBy === user.id;
 	}
 
 	/** Throw unless the CR is in the expected (non-terminal) status for an action. */
@@ -216,20 +225,23 @@ export class CrService {
 		return this.repo.save(cr);
 	}
 
-	/** Read a single CR. */
+	/** Read a single CR, enforcing the caller's read policy and scope. */
 	get(user: ReqUser, id: string): ChangeRequest {
-		return this.getOrThrow(user, id);
+		if (!crReadScope(user)) throw Errors.forbidden('Missing cr_r_* permission');
+		const cr = this.getOrThrow(user, id);
+		if (!this.canRead(user, cr)) throw Errors.notFound(`CR ${id} not found`);
+		return cr;
 	}
 
 	/** List the CRs this user is allowed to see. Honor the user's read scope (u/w/o). */
 	list(user: ReqUser): ChangeRequest[] {
-		// TODO: org scoping happens in the repo; narrow further by the caller's read scope.
-		return this.repo.list(user);
+		if (!crReadScope(user)) throw Errors.forbidden('Missing cr_r_* permission');
+		return this.repo.list(user).filter((cr) => this.canRead(user, cr));
 	}
 
 	/** Recompute and persist totals for a CR (used by tests and before routing). Provided. */
 	recomputeTotals(user: ReqUser, id: string): ChangeRequest {
-		const cr = this.getOrThrow(user, id);
+		const cr = this.get(user, id);
 		const agreement = this.getAgreement(cr);
 		cr.totals = computeTotals(agreement, cr);
 		return this.repo.save(cr);

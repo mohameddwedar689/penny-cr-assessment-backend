@@ -23,7 +23,8 @@ export class CrRepo {
 	}
 
 	findOne(user: ReqUser, id: string): ChangeRequest | undefined {
-		return this.store.get(id);
+		const cr = this.store.get(id);
+		return cr && cr.orgCode === user.orgCode ? cr : undefined;
 	}
 
 	save(cr: ChangeRequest): ChangeRequest {
