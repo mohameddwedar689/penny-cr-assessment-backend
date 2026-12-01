@@ -52,13 +52,43 @@ export class CrService {
 	}
 
 	private getCommitteeConfig(): { members: string[]; head: string } {
-		if (!this.committeeConfig) throw Errors.validation('Committee is not configured');
-		return this.committeeConfig;
+		const config = this.committeeConfig;
+		if (!config || config.members.length === 0 || !config.members.includes(config.head)) {
+			throw Errors.validation('Committee is not configured');
+		}
+		return config;
 	}
 
 	private initCommittee(cr: ChangeRequest): void {
 		const config = this.getCommitteeConfig();
 		cr.committee = { members: [...config.members], head: config.head, votes: [] };
+	}
+
+	/**
+	 * Resolve a committee vote once the outcome is decided: a strict majority of members must
+	 * approve AND the head must confirm. A head rejection (or a majority becoming impossible)
+	 * rejects the CR. Runs the two declared resolution transitions so both are audited.
+	 */
+	private resolveCommitteeIfDecided(cr: ChangeRequest, byUserId: string, at: string): void {
+		const committee = cr.committee;
+		if (!committee) return;
+
+		const majority = Math.floor(committee.members.length / 2) + 1;
+		const approvals = committee.votes.filter((v) => v.decision === 'APPROVE').length;
+		const headVote = committee.votes.find((v) => v.userId === committee.head)?.decision;
+		const votesRemaining = committee.members.length - committee.votes.length;
+
+		const approved = approvals >= majority && headVote === 'APPROVE';
+		const rejected = headVote === 'REJECT' || approvals + votesRemaining < majority;
+		if (!approved && !rejected) return;
+
+		committee.resolvedAt = at;
+		this.transition(cr, CrStatus.COMMITTEE_DECISION, CrAction.RESOLVE_COMMITTEE, byUserId, at, 'Committee vote resolved');
+		if (approved) {
+			this.transition(cr, CrStatus.APPROVED, CrAction.RESOLVE_COMMITTEE, byUserId, at, 'Majority approved and head confirmed');
+		} else {
+			this.transition(cr, CrStatus.REJECTED, CrAction.RESOLVE_COMMITTEE, byUserId, at, 'Committee rejected the change');
+		}
 	}
 
 	/** Apply a legal transition and append an immutable audit entry. Provided helper. */
@@ -122,8 +152,19 @@ export class CrService {
 	}
 
 	castVote(user: ReqUser, id: string, decision: 'APPROVE' | 'REJECT', at: string): ChangeRequest {
-		// TODO: only committee members may vote; resolve on majority + head decision.
-		throw Errors.validation('castVote not implemented');
+		const cr = this.getOrThrow(user, id);
+		this.assertPolicy(user, 'a', cr);
+		this.requireStatus(cr, CrStatus.COMMITTEE_VOTING, 'vote on');
+
+		const committee = cr.committee;
+		if (!committee) throw Errors.validation('Change request has no committee');
+		if (!committee.members.includes(user.id)) throw Errors.forbidden('Only committee members may vote');
+		if (committee.votes.some((v) => v.userId === user.id)) throw Errors.conflict('Committee member has already voted');
+
+		committee.votes = [...committee.votes, { userId: user.id, decision, at }];
+		cr.audit = [...cr.audit, { action: CrAction.CAST_VOTE, byUserId: user.id, at, note: decision }];
+		this.resolveCommitteeIfDecided(cr, user.id, at);
+		return this.repo.save(cr);
 	}
 
 	returnToDraft(user: ReqUser, id: string, at: string): ChangeRequest {
