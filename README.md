@@ -22,6 +22,25 @@ npm run format     # prettier --write
 No database is required: the suite operates on in-memory domain objects, so everything runs from a clean
 clone after `npm ci`.
 
+## Web UI (Task 6)
+
+This package is the backend variant and originally shipped without a `web/` app. Task 6 adds a minimal
+Angular 19 app under `web/` plus a small Node HTTP adapter (`src/api-server.ts`) that exposes the existing
+in-memory service. Angular dependencies live only in `web/package.json`; the root package keeps its
+original dependencies.
+
+```bash
+npm run api          # build the backend and serve the API on http://localhost:3000
+# in a second terminal
+cd web
+npm ci
+npm start            # Angular dev server on http://localhost:4200 (proxies /api to :3000)
+```
+
+The UI lets you pick a seeded user, filter the list by status, and open a CR detail view with totals/delta,
+draft changes, committee votes, approvals, timeline, and only the actions that user is permitted to take.
+The API remains the source of truth; the UI permission helper only hides actions.
+
 ## Policy-string convention
 
 Permissions are strings shaped **`cr_{action}_{scope}`**:
@@ -80,9 +99,11 @@ src/
     cr-repo.ts               # in-memory data layer + org-scope choke point
     cr-service.ts            # action orchestration  (stubs to implement)
   seed.ts                    # deterministic fixtures (two orgs, users, agreements, budgets, CRs)
+  api-server.ts              # Task 6 dev-only HTTP adapter for the Angular UI (no new backend deps)
 test/
   cr-totals.spec.ts          # one failing case to start from
   cr-transitions.spec.ts     # one failing case to start from
+web/                         # Task 6 Angular 19 list/detail UI (own package.json/dependencies)
 ```
 
 ## A note on AI tools

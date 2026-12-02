@@ -1,0 +1,185 @@
+<div class="page">
+  <header class="topbar">
+    <div>
+      <h1>Contract Change Requests</h1>
+      <p class="subtitle">
+        Lists and actions are scoped to the selected user's organization and read scope. The API enforces every rule;
+        the UI only hides actions the user cannot take.
+      </p>
+    </div>
+    <div class="controls">
+      <label>
+        User
+        <select [(ngModel)]="currentUserId" (ngModelChange)="onUserChange()">
+          <option *ngFor="let user of users" [value]="user.id">{{ user.id }} ({{ user.orgCode }})</option>
+        </select>
+      </label>
+      <label>
+        Status
+        <select [(ngModel)]="statusFilter" (ngModelChange)="onStatusChange()">
+          <option value="">All</option>
+          <option *ngFor="let status of statuses" [value]="status">{{ status }}</option>
+        </select>
+      </label>
+      <button type="button" (click)="refresh()" [disabled]="loading">Refresh</button>
+    </div>
+  </header>
+
+  <div class="error" *ngIf="error">{{ error }}</div>
+
+  <main class="layout">
+    <section class="list">
+      <h2>
+        Change requests <span class="count">{{ crs.length }}</span>
+      </h2>
+      <p class="muted" *ngIf="!loading && !crs.length">No change requests are visible for this user and filter.</p>
+      <p class="muted" *ngIf="loading">Loading...</p>
+
+      <table *ngIf="crs.length">
+        <thead>
+          <tr>
+            <th>ID</th>
+            <th>Status</th>
+            <th>Agreement</th>
+            <th class="numeric">Delta</th>
+            <th>Created by</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr *ngFor="let cr of crs" (click)="select(cr)" [class.selected]="selected?.id === cr.id">
+            <td class="mono">{{ cr.id }}</td>
+            <td>
+              <span class="status" [attr.data-status]="cr.status">{{ cr.status }}</span>
+            </td>
+            <td>{{ cr.agreementId }}</td>
+            <td class="numeric" [class.positive]="cr.totals.delta > 0" [class.negative]="cr.totals.delta < 0">
+              {{ cr.totals.delta | number : '1.2-2' }}
+            </td>
+            <td>{{ cr.createdBy }}</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="detail" *ngIf="selected as cr; else noSelection">
+      <div class="detail-head">
+        <div>
+          <h2 class="mono">{{ cr.id }}</h2>
+          <p class="muted">{{ cr.orgCode }} · {{ cr.agreementId }} · workspace {{ cr.workspaceId }}</p>
+        </div>
+        <span class="status" [attr.data-status]="cr.status">{{ cr.status }}</span>
+      </div>
+
+      <div class="totals">
+        <div>
+          <span>Baseline</span>
+          <strong>{{ cr.totals.baselineTotal | number : '1.2-2' }}</strong>
+        </div>
+        <div>
+          <span>New total</span>
+          <strong>{{ cr.totals.newTotal | number : '1.2-2' }}</strong>
+        </div>
+        <div>
+          <span>Delta</span>
+          <strong [class.positive]="cr.totals.delta > 0" [class.negative]="cr.totals.delta < 0">
+            {{ cr.totals.delta | number : '1.2-2' }}
+          </strong>
+        </div>
+      </div>
+
+      <dl class="meta">
+        <div>
+          <dt>Created by</dt>
+          <dd>{{ cr.createdBy }}</dd>
+        </div>
+        <div>
+          <dt>Version</dt>
+          <dd>{{ cr.version }}</dd>
+        </div>
+        <div>
+          <dt>Type</dt>
+          <dd>{{ cr.type.join(', ') }}</dd>
+        </div>
+        <div>
+          <dt>Agreement</dt>
+          <dd>{{ cr.agreementId }}</dd>
+        </div>
+      </dl>
+
+      <div class="actions" *ngIf="allowed(cr).length > 0; else noActions">
+        <button
+          type="button"
+          *ngFor="let action of allowed(cr)"
+          (click)="run(action, cr)"
+          [disabled]="!!busyAction"
+          [class.danger]="action === 'reject' || action === 'voteReject'"
+        >
+          {{ busyAction === action ? 'Working...' : actionLabel(action) }}
+        </button>
+      </div>
+      <ng-template #noActions>
+        <p class="muted">No actions are available for this user in this state.</p>
+      </ng-template>
+
+      <h3>Draft changes</h3>
+      <ng-container *ngIf="cr.draftChanges.lineItems as items; else noDraft">
+        <p class="muted" *ngIf="!items.length">No line-item changes in the draft.</p>
+        <table class="compact" *ngIf="items.length">
+          <thead>
+            <tr>
+              <th>SKU</th>
+              <th class="numeric">Qty</th>
+              <th class="numeric">Unit price</th>
+              <th class="numeric">Line total</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr *ngFor="let item of items">
+              <td>{{ item.sku }}</td>
+              <td class="numeric">{{ item.quantity }}</td>
+              <td class="numeric">{{ item.unitPrice | number : '1.2-2' }}</td>
+              <td class="numeric">{{ item.quantity * item.unitPrice | number : '1.2-2' }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </ng-container>
+      <ng-template #noDraft><p class="muted">No line-item changes in the draft.</p></ng-template>
+      <p *ngIf="cr.draftChanges.newEndDate"><strong>New end date:</strong> {{ cr.draftChanges.newEndDate }}</p>
+
+      <ng-container *ngIf="cr.committee as committee">
+        <h3>Committee</h3>
+        <p class="muted">Members: {{ committee.members.join(', ') }} · Head: {{ committee.head }}</p>
+        <ul class="plain">
+          <li *ngFor="let vote of committee.votes">
+            <span class="mono">{{ vote.userId }}</span> voted <strong>{{ vote.decision }}</strong> at {{ vote.at }}
+          </li>
+          <li *ngIf="!committee.votes.length" class="muted">No votes cast yet.</li>
+        </ul>
+        <p *ngIf="committee.resolvedAt" class="muted">Resolved at {{ committee.resolvedAt }}</p>
+      </ng-container>
+
+      <h3>Approvals</h3>
+      <ul class="plain">
+        <li *ngFor="let approval of cr.approvals">
+          <span class="mono">{{ approval.userId }}</span> — {{ approval.action }} at {{ approval.at }}
+        </li>
+        <li *ngIf="!cr.approvals.length" class="muted">No approvals recorded.</li>
+      </ul>
+
+      <h3>Timeline</h3>
+      <ol class="timeline">
+        <li *ngFor="let entry of cr.audit">
+          <strong>{{ entry.action }}</strong> by <span class="mono">{{ entry.byUserId }}</span> at {{ entry.at }}
+          <span *ngIf="entry.note" class="muted"> — {{ entry.note }}</span>
+        </li>
+        <li *ngIf="!cr.audit.length" class="muted">No audit entries yet.</li>
+      </ol>
+    </section>
+
+    <ng-template #noSelection>
+      <section class="detail empty-detail">
+        <p class="muted">Select a change request to see its totals, timeline and permitted actions.</p>
+      </section>
+    </ng-template>
+  </main>
+</div>
